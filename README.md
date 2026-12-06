@@ -2,7 +2,7 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![Version](https://img.shields.io/badge/version-1.1.0-blue)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![Output](https://img.shields.io/badge/output-PDF-orange)
@@ -43,6 +43,9 @@ litematic2pdf reads a schematic file created in the [Litematica](https://www.cur
 | **Running header** | Every page carries the guide title on the left, "Layer-by-layer Build Guide" on the right, and page numbers |
 | **Watermark** | Configurable multi-line diagonal watermark behind the build plus a signature mark in the corner; can be replaced or fully disabled |
 | **Multi-region schematics** | A `.litematic` with several separate constructions lists them automatically and allows selecting which regions to process |
+| **Drag and drop** | Drop a `.litematic` anywhere on the GUI window; regions and the guide title fill in immediately. Falls back to the file dialog when `tkinterdnd2` is unavailable |
+| **PDF protection** | By default every PDF is encrypted with AES-256: editing, copying and text extraction are denied, printing is allowed. Disable with `--no-lock` |
+| **Standalone build** | A single-file Windows executable with textures, fonts and the demo schematic built in — no Python required |
 
 ## Installation
 
@@ -78,7 +81,7 @@ Textures are stored in `textures/` and are not part of the repository — they a
 python guide.py
 ```
 
-The interface provides schematic selection, guide title and description fields, region selection, cut-axis choice, watermark settings, and a one-click PDF generation with direct open of the result.
+The interface provides schematic selection — by dialog or by dropping a file onto the window — plus guide title and description fields, region selection, cut-axis choice, watermark settings, and one-click PDF generation with direct open of the result.
 
 ### Command line
 
@@ -104,7 +107,8 @@ python make_pdf.py build.litematic --title "Modern house" --page a3
 | `--watermark "text"` / `--no-watermark` | replace or disable the default page watermark |
 | `--background image.jpg` | page background image (default: `background.png` near the schematic if present) |
 | `--textures-dir path` | custom block texture directory |
-| `--force` | bypass the schematic size guard (2 million blocks) |
+| `--no-lock` | do not encrypt the PDF or restrict its permissions (protected by default) |
+| `--force` | bypass the schematic size guard (2.5 million blocks) |
 | `--debug` | show a full traceback on unexpected errors |
 | `--version` | print version |
 
@@ -124,15 +128,9 @@ pip install pyinstaller
 pyinstaller --noconfirm litematic2pdf.spec
 ```
 
-The resulting executable is written to `dist\`. Bundled payload includes block textures, fonts, and the demo schematic; all data is referenced from `litematic2pdf.spec`, so the built exe requires no external files.
+The resulting executable is written to `dist\litematic2pdf.exe`. Bundled payload includes block textures, fonts, the demo schematic and the Tcl/Tk drag-and-drop extension; everything is referenced from `litematic2pdf.spec`, so the built exe requires no external files.
 
-Equivalent single-line invocation, when a spec file is not desired:
-
-```bash
-pyinstaller --noconfirm --onefile --windowed --paths src ^
-  --add-data "textures;textures" --add-data "lantern.png;." ^
-  --add-data "villager_house.litematic;." guide.py
-```
+Prebuilt binaries are attached to the [Releases](https://github.com/NikkDevelop/litematic2pdf/releases) page: download `litematic2pdf.exe`, double-click it and use the interface. Windows may warn about an unknown publisher because the binary is unsigned — choose "More info → Run anyway".
 
 ## Self-test
 
@@ -173,6 +171,11 @@ litematic2pdf/
 │   ├── render.py               — layer rasterization: blocks, shadows, arrows, grid
 │   ├── fonts.py                — primary and signature (handwritten) fonts
 │   ├── pdf.py                  — cover, layer pages, materials summary, watermark
+│   ├── models.py               — Bounds, document model, slicing along axes
+│   ├── layout.py               — paper sizes and page geometry
+│   ├── theme.py                — colors, styles, escaping, formatting
+│   ├── protection.py           — AES-256 encryption, permissions, metadata/XMP
+│   ├── dnd.py                  — drag-and-drop handling for the GUI
 │   ├── cli.py                  — argument parsing and the main pipeline
 │   ├── gui.py                  — Tkinter interface panel
 │   ├── fetch.py                — vanilla texture downloader
@@ -213,3 +216,4 @@ litematic2pdf/
 - One page equals one layer; very large builds produce proportionally thicker PDFs. This is intentional and convenient during construction.
 - Orientation in top-down view: north at the top of the page, east on the right.
 - The Windows executable is unsigned; SmartScreen will warn on first launch.
+- PDF permissions are respected by mainstream viewers but can be bypassed by tools that ignore encryption; use `--no-lock` when an editable copy is needed.

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "litematic2pdf"
-version = "1.0.0"
+version = "1.1.0"
 description = "Layer-by-layer PDF build guides from Litematica (.litematic) schematics"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -12,6 +12,14 @@ dependencies = [
     "nbtlib>=2.0",
     "Pillow>=10",
     "reportlab>=4",
+    "pypdf>=5",
+    # drag and drop of a .litematic onto the GUI window (optional at runtime)
+    "tkinterdnd2>=0.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
 ]
 
 [project.scripts]
@@ -21,3 +29,6 @@ litematic2pdf-fetch = "litematic2pdf.fetch:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -9,6 +9,7 @@ from .blocks import TINTS, WOOD_COLORS, apply_tint
 # Pictures are searched beside the tool / schematic files.
 PHOTO_FILES = {
     "lantern": "lantern.png",
+    "campfire": "Campfire.png",
 }
 
 PHOTO_FILL = 0.9  # fraction of the cell the fitted picture occupies
@@ -286,39 +287,71 @@ def side_texture_candidates(base):
 
 
 class TextureSet:
+    """Lazy texture library.
+
+    A full vanilla pack contains well over a thousand 16×16 PNGs.  Loading all
+    of them eagerly costs tens of megabytes for a guide that may use only a few
+    dozen blocks, so files are indexed by filename and opened on first use.
+    Custom artwork (``PHOTO_FILES``) is already small and stays in memory.
+    """
+
     def __init__(self, root, photo_dirs=None):
-        d = Path(root) / "block"
-        self._textures = {}
-        if d.is_dir():
-            for p in d.glob("*.png"):
-                try:
-                    self._textures[p.stem] = Image.open(p).convert("RGBA")
-                except Exception:
-                    pass
+        self._paths = {}
+        self._loaded = {}
+        if root is not None:
+            d = Path(root) / "block"
+            if d.is_dir():
+                for path in d.glob("*.png"):
+                    self._paths[path.stem] = path
         # custom artwork wins over vanilla sprites (both top and side views)
         if photo_dirs is None:
-            here = Path(root)
+            here = Path(root) if root is not None else Path.cwd()
             photo_dirs = [Path.cwd(), here, here.parent]
-        overrides = load_photo_overrides(photo_dirs)
-        self._textures.update(overrides)
-        self.photos = list(overrides)
+        self._overrides = load_photo_overrides(photo_dirs)
+        self.photos = list(self._overrides)
         self._cache = {}
 
     @property
     def count(self):
-        return len(self._textures)
+        return len(set(self._paths) | set(self._overrides))
+
+    def _image(self, name):
+        """Return a texture by file stem, or ``None``."""
+        image = self._overrides.get(name)
+        if image is not None:
+            return image
+        if name in self._loaded:
+            return self._loaded[name]
+        path = self._paths.get(name)
+        if path is None:
+            return None
+        try:
+            with Image.open(path) as source:
+                image = source.convert("RGBA")
+        except Exception:
+            image = None
+        self._loaded[name] = image
+        return image
+
+    def _lookup(self, base, candidates):
+        # Custom artwork belongs to the block itself, not to one particular
+        # vanilla file name.  This matters for campfire: its top candidate is
+        # ``campfire_log_lit``, so checking only candidate names would miss the
+        # override and silently fall back to the stock sprite.
+        override = self._overrides.get(base)
+        if override is not None:
+            return override
+        for candidate in candidates:
+            image = self._image(candidate)
+            if image is not None:
+                tint = TINTS.get(base)
+                return apply_tint(image, tint) if tint else image
+        return None
 
     def get(self, name):
         base = name.split(":")[-1]
         if base not in self._cache:
-            found = None
-            for cand in texture_candidates(base):
-                img = self._textures.get(cand)
-                if img is not None:
-                    tint = TINTS.get(base)
-                    found = apply_tint(img, tint) if tint else img
-                    break
-            self._cache[base] = found
+            self._cache[base] = self._lookup(base, texture_candidates(base))
         return self._cache[base]
 
     def get_side(self, name):
@@ -334,14 +367,8 @@ class TextureSet:
         base = name.split(":")[-1]
         cache_key = base + "|side"
         if cache_key not in self._cache:
-            found = None
-            for cand in side_texture_candidates(base):
-                img = self._textures.get(cand)
-                if img is not None:
-                    tint = TINTS.get(base)
-                    found = apply_tint(img, tint) if tint else img
-                    break
-            self._cache[cache_key] = found
+            self._cache[cache_key] = self._lookup(
+                base, side_texture_candidates(base))
         return self._cache[cache_key]
 
 

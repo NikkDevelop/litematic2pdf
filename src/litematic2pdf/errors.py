@@ -2,7 +2,7 @@
 
 
 
-MAX_VOLUME = 2_000_000
+MAX_VOLUME = 2_500_000
 
 
 class LitematicError(RuntimeError):

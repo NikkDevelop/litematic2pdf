@@ -309,19 +309,26 @@ def pretty_name(name):
 
 
 def block_shape(name, props=None):
-    """Render shape for slabs/stairs, else 'full'.
+    """Return the render geometry for a block state.
 
-    Uses block state properties from the schematic: slab 'type' (top/bottom),
-    stair 'facing' (the full-height half lies on this side) and 'shape'
-    (straight / inner_left.. / outer_left..) exactly as in vanilla stair models.
+    The shape string is intentionally small and serialisable; the renderer
+    interprets it for both top views and elevations.  Recognised families:
+    slabs, stairs, trapdoors, doors, fences/gates, panes, walls, carpets,
+    snow layers, buttons, pressure plates and fluids.
     """
+    p = props or {}
+
+    def flag(*names):
+        return "".join("1" if str(p.get(n, "false")).lower() in
+                       ("true", "1", "yes") else "0" for n in names)
+
     if name.endswith("_slab"):
-        t = (props or {}).get("type", "bottom")
+        t = p.get("type", "bottom")
         if t == "double":
             return "full"
         return "slab_top" if t == "top" else "slab_bottom"
+
     if name.endswith("_stairs"):
-        p = props or {}
         f = p.get("facing", "north")
         if f not in ("north", "south", "east", "west"):
             f = "north"
@@ -329,7 +336,61 @@ def block_shape(name, props=None):
         if shp not in ("straight", "inner_left", "inner_right",
                        "outer_left", "outer_right"):
             shp = "straight"
-        return f"stairs:{f}:{shp}"
+        half = "top" if p.get("half") == "top" else "bottom"
+        return f"stairs:{f}:{shp}:{half}"
+
+    if name.endswith("_trapdoor"):
+        half = "top" if p.get("half") == "top" else "bottom"
+        facing = p.get("facing", "north")
+        if facing not in ("north", "south", "east", "west"):
+            facing = "north"
+        opened = "1" if str(p.get("open", "false")).lower() == "true" else "0"
+        return f"trapdoor:{half}:{facing}:{opened}"
+
+    if name.endswith("_door"):
+        half = "upper" if p.get("half") == "upper" else "lower"
+        facing = p.get("facing", "north")
+        if facing not in ("north", "south", "east", "west"):
+            facing = "north"
+        opened = "1" if str(p.get("open", "false")).lower() == "true" else "0"
+        hinge = "right" if p.get("hinge") == "right" else "left"
+        return f"door:{half}:{facing}:{opened}:{hinge}"
+
+    if name.endswith("_fence_gate"):
+        facing = p.get("facing", "north")
+        if facing not in ("north", "south", "east", "west"):
+            facing = "north"
+        opened = "1" if str(p.get("open", "false")).lower() == "true" else "0"
+        return f"gate:{facing}:{opened}"
+
+    if name.endswith("_fence"):
+        return "fence:" + flag("north", "east", "south", "west")
+
+    if name.endswith("_wall") and not name.endswith(("_wall_sign", "_wall_banner")):
+        return "wall:" + flag("north", "east", "south", "west") + ":" + flag("up")
+
+    if name.endswith("_pane"):
+        return "pane:" + flag("north", "east", "south", "west")
+
+    if name.endswith("_carpet"):
+        return "carpet"
+
+    if name == "snow":
+        try:
+            layers = max(1, min(8, int(p.get("layers", 1))))
+        except (TypeError, ValueError):
+            layers = 1
+        return f"snow:{layers}"
+
+    if name.endswith("_button"):
+        return "button"
+
+    if name.endswith("_pressure_plate"):
+        return "plate"
+
+    if name in ("water", "lava", "powder_snow"):
+        return "fluid"
+
     return "full"
 
 
@@ -343,22 +404,37 @@ _STAIR_BASE = {
 }
 
 
-def shape_parts(shape, s):
-    """Cell sub-shapes as (x, y, w, h, dark).
+def _strip(s, fraction=8):
+    return max(1, s // fraction)
 
-    Top view mapping for axis y: north = up, south = down, west = left,
-    east = right. Stairs are drawn from their real footprint: the full-height
-    half/quadrants stay bright, the lower parts are shaded like a cast shadow,
-    so the facing direction matches the schematic exactly (including
-    inner/outer corner stairs via 'shape').
+
+def _line_parts(s, directions, thickness=None):
+    """Rails/panes: a centre post plus thin arms in the given directions."""
+    t = thickness or max(1, s // 10)
+    mid = s // 2
+    half = t // 2
+    parts = [(mid - half, mid - half, t, t, False)]
+    d = set(directions)
+    if "north" in d:
+        parts.append((mid - half, 0, t, mid - half, False))
+    if "south" in d:
+        parts.append((mid - half, mid + half + (t % 2), t,
+                      s - (mid + half + (t % 2)), False))
+    if "west" in d:
+        parts.append((0, mid - half, mid - half, t, False))
+    if "east" in d:
+        parts.append((mid + half + (t % 2), mid - half,
+                      s - (mid + half + (t % 2)), t, False))
+    return [part for part in parts if part[2] > 0 and part[3] > 0]
+
+
+def _stair_world_tall(shape):
+    """World quadrants occupied by the full-height part of a stair.
+
+    Quadrants are numbered clockwise from the north-west corner of the cell:
+    0 = NW, 1 = NE, 2 = SE, 3 = SW.  Litematica's ``facing`` points towards
+    the rising side, and ``*_left`` is ``*_right`` rotated by 270 degrees.
     """
-    if shape == "full":
-        return [(0, 0, s, s, False)]
-    h = max(1, s // 2)
-    if shape == "slab_bottom":
-        return [(0, h, s, h, False)]
-    if shape == "slab_top":
-        return [(0, 0, s, h, False)]
     pieces = shape.split(":")
     facing = pieces[1] if len(pieces) > 1 else "north"
     shp = pieces[2] if len(pieces) > 2 else "straight"
@@ -366,13 +442,239 @@ def shape_parts(shape, s):
         "outer" if shp.startswith("outer") else "straight"
     turn = _FACING_TURNS.get(facing, 3)
     if shp.endswith("left"):
-        turn = (turn + 3) % 4  # blockstates: *_left = *_right rotated 270 cw
-    tall, low = _STAIR_BASE[kind]
-    # quadrant rects (local coords): index clockwise from NW
-    quad = {0: (0, 0, h, h), 1: (h, 0, s - h, h),
-            2: (h, h, s - h, s - h), 3: (0, h, h, s - h)}
+        turn = (turn + 3) % 4
+    tall, _low = _STAIR_BASE[kind]
+    return {(q + turn) % 4 for q in tall}
+
+
+def _stair_side_parts(shape, s, axis):
+    """Exact silhouette of a stair seen in an elevation.
+
+    Each cell is divided into four quadrants in plan.  Projecting along the
+    slice axis takes the maximum height of the two quadrants that overlap on
+    screen, which gives the correct stepped profile for straight, inner and
+    outer stairs (including top-half stairs).
+    """
+    pieces = shape.split(":")
+    half = pieces[3] if len(pieces) > 3 else "bottom"
+    world_tall = _stair_world_tall(shape)
+    half_w = s // 2
+
+    if axis == "z":
+        groups = ((0, 3), (1, 2))       # west half, east half
+    else:                               # axis == "x"
+        groups = ((0, 1), (2, 3))       # north half, south half
+
     parts = []
-    for q in sorted(tall | low):
-        rx, ry, rw, rh = quad[(q + turn) % 4]
-        parts.append((rx, ry, rw, rh, q in low))
+    for idx, group in enumerate(groups):
+        x = idx * half_w
+        width = half_w if idx == 0 else s - half_w
+        if any(q in world_tall for q in group):
+            parts.append((x, 0, width, s, False))
+        elif half == "top":
+            # A top-half stair's low step is attached to the ceiling.
+            parts.append((x, 0, width, half_w, True))
+        else:
+            parts.append((x, s - half_w, width, half_w, True))
     return parts
+
+
+def _door_parts(shape, s, axis):
+    pieces = shape.split(":")
+    facing = pieces[2] if len(pieces) > 2 else "north"
+    opened = pieces[3] == "1" if len(pieces) > 3 else False
+    hinge = pieces[4] if len(pieces) > 4 else "left"
+    t = _strip(s, 6)
+
+    if axis == "y":
+        edge = facing
+        if opened:
+            edge = {"north": "west" if hinge == "left" else "east",
+                    "south": "east" if hinge == "left" else "west",
+                    "east": "north" if hinge == "left" else "south",
+                    "west": "south" if hinge == "left" else "north"}[facing]
+        if edge == "north":
+            return [(0, 0, s, t, False)]
+        if edge == "south":
+            return [(0, s - t, s, t, False)]
+        if edge == "west":
+            return [(0, 0, t, s, False)]
+        return [(s - t, 0, t, s, False)]
+
+    # Elevation: a door is a thin panel.  Broad faces (facing along the
+    # view direction) fill the cell; edge-on doors become a narrow strip.
+    broad = (axis == "z" and facing in ("north", "south")) or \
+            (axis == "x" and facing in ("east", "west"))
+    if opened:
+        broad = not broad
+    if broad:
+        return [(0, 0, s, s, False)]
+    if facing in ("north", "south"):
+        x = s - t if facing == "north" else 0
+        return [(x, 0, t, s, False)]
+    y = s - t if facing == "west" else 0
+    return [(0, y, s, t, False)]
+
+
+def _trapdoor_parts(shape, s, axis):
+    pieces = shape.split(":")
+    half = pieces[1] if len(pieces) > 1 else "bottom"
+    facing = pieces[2] if len(pieces) > 2 else "north"
+    opened = pieces[3] == "1" if len(pieces) > 3 else False
+    t = max(1, s // 5)
+    if axis == "y":
+        if not opened:
+            e = max(1, s // 12)
+            return [(0, 0, s, s, False), (0, 0, s, e, True),
+                    (0, s - e, s, e, True)]
+        if facing in ("north", "south"):
+            y = 0 if facing == "north" else s - t
+            return [(0, y, s, t, False)]
+        x = 0 if facing == "west" else s - t
+        return [(x, 0, t, s, False)]
+
+    # Elevation: closed = horizontal lid; open = vertical panel.  A panel
+    # whose face is parallel to the paper fills the cell, an edge-on panel is
+    # a narrow strip.
+    if not opened:
+        y = 0 if half == "top" else s - t
+        return [(0, y, s, t, False)]
+    face_on = (axis == "z" and facing in ("north", "south")) or \
+              (axis == "x" and facing in ("east", "west"))
+    if face_on:
+        return [(0, 0, s, s, False)]
+    if facing in ("north", "south"):
+        x = 0 if facing == "north" else s - t
+        return [(x, 0, t, s, False)]
+    y = 0 if facing == "west" else s - t
+    return [(0, y, s, t, False)]
+
+
+def shape_parts(shape, s, view="top", axis="y"):
+    """Cell sub-shapes as ``(x, y, width, height, dark)``.
+
+    ``view`` is ``"top"`` for horizontal layer maps and ``"side"`` for
+    elevations.  Coordinates are image-space (y grows down).  ``dark`` marks
+    the lower/less exposed part so it can be shaded like a cast shadow.
+    """
+    if shape in ("full", "fluid"):
+        return [(0, 0, s, s, False)]
+    if shape == "carpet":
+        if view == "top":
+            e = max(1, s // 10)
+            return [(0, 0, s, s, False), (0, 0, s, e, True),
+                    (0, s - e, s, e, True)]
+        return [(0, s - max(1, s // 8), s, max(1, s // 8), False)]
+    if shape == "button":
+        q = max(1, s // 3)
+        if view == "top":
+            return [((s - q) // 2, (s - q) // 2, q, q, False)]
+        return [(0, (s - q) // 2, s, q, False)]
+    if shape == "plate":
+        if view == "top":
+            q = max(1, s - 2 * max(1, s // 10))
+            e = max(1, s // 10)
+            return [(e, e, q, q, False)]
+        return [(0, s - max(1, s // 8), s, max(1, s // 8), False)]
+    if shape.startswith("snow:"):
+        try:
+            layers = max(1, min(8, int(shape.split(":")[1])))
+        except (ValueError, IndexError):
+            layers = 1
+        if view == "top":
+            return [(0, 0, s, s, False)]
+        h = max(1, s * layers // 8)
+        return [(0, s - h, s, h, False)]
+    if shape.startswith("pane:"):
+        flags = shape.split(":")[1] if ":" in shape else "0000"
+        dirs = [name for name, bit in zip(("north", "east", "south", "west"), flags)
+                if bit == "1"] or ["north", "south"]
+        if view == "top":
+            return _line_parts(s, dirs, thickness=max(1, s // 12))
+        t = max(1, s // 12)
+        face_on = ("east" in dirs or "west" in dirs) if axis == "z" \
+            else ("north" in dirs or "south" in dirs)
+        if face_on:
+            return [(0, 0, s, s, False)]
+        return [((s - t) // 2, 0, t, s, False)]
+    if shape.startswith("fence:") or shape.startswith("gate:"):
+        is_gate = shape.startswith("gate:")
+        if is_gate:
+            pieces = shape.split(":")
+            facing = pieces[1] if len(pieces) > 1 else "north"
+            opened = pieces[2] == "1" if len(pieces) > 2 else False
+            flags = "0000" if opened else "1111"
+        else:
+            facing = ""
+            opened = False
+            flags = shape.split(":")[1] if ":" in shape else "0000"
+        dirs = [name for name, bit in zip(("north", "east", "south", "west"), flags)
+                if bit == "1"]
+        if view == "top":
+            if is_gate:
+                t = max(1, s // 6)
+                if opened:
+                    if facing in ("north", "south"):
+                        x = 0 if facing == "north" else s - t
+                        return [(x, 0, t, s, False)]
+                    y = 0 if facing == "west" else s - t
+                    return [(0, y, s, t, False)]
+                if facing in ("north", "south"):
+                    return [(0, (s - t) // 2, s, t, False)]
+                return [((s - t) // 2, 0, t, s, False)]
+            return _line_parts(s, dirs, thickness=max(1, s // 6))
+        post = max(1, s // 4)
+        parts = [((s - post) // 2, 0, post, s, False)]
+        horizontal = ("east" in dirs or "west" in dirs) if axis == "z" \
+            else ("north" in dirs or "south" in dirs)
+        if horizontal:
+            t = max(1, s // 8)
+            parts.append((0, s // 3, s, t, False))
+            parts.append((0, 2 * s // 3, s, t, False))
+        return parts
+    if shape.startswith("wall:"):
+        flags = shape.split(":")[1] if ":" in shape else "0000"
+        dirs = [name for name, bit in zip(("north", "east", "south", "west"), flags)
+                if bit == "1"]
+        if view == "top":
+            return _line_parts(s, dirs, thickness=max(1, s // 4))
+        post = max(1, s // 3)
+        parts = [((s - post) // 2, 0, post, s, False)]
+        horizontal = ("east" in dirs or "west" in dirs) if axis == "z" \
+            else ("north" in dirs or "south" in dirs)
+        if horizontal:
+            t = max(1, s // 8)
+            parts.append((0, s // 3, s, t, False))
+            parts.append((0, 2 * s // 3, s, t, False))
+        return parts
+    if shape == "slab_bottom":
+        return [(0, s // 2, s, s - s // 2, False)]
+    if shape == "slab_top":
+        return [(0, 0, s, s // 2, False)]
+    if shape.startswith("trapdoor:"):
+        return _trapdoor_parts(shape, s, axis if view == "side" else "y")
+    if shape.startswith("door:"):
+        return _door_parts(shape, s, axis if view == "side" else "y")
+    if shape.startswith("stairs:"):
+        if view == "side":
+            return _stair_side_parts(shape, s, axis)
+        shp = shape.split(":")[2] if len(shape.split(":")) > 2 else "straight"
+        kind = "inner" if shp.startswith("inner") else \
+            "outer" if shp.startswith("outer") else "straight"
+        turn = _FACING_TURNS.get(shape.split(":")[1]
+                                  if len(shape.split(":")) > 1 else "north", 3)
+        if shp.endswith("left"):
+            turn = (turn + 3) % 4
+        _tall, low = _STAIR_BASE[kind]
+        # quadrant rects (local coords): index clockwise from NW
+        quad = {0: (0, 0, s // 2, s // 2),
+                1: (s // 2, 0, s - s // 2, s // 2),
+                2: (s // 2, s // 2, s - s // 2, s - s // 2),
+                3: (0, s // 2, s // 2, s - s // 2)}
+        parts = []
+        for world_q in range(4):
+            base_q = (world_q - turn) % 4
+            rx, ry, rw, rh = quad[world_q]
+            parts.append((rx, ry, rw, rh, base_q in low))
+        return parts
+    return [(0, 0, s, s, False)]

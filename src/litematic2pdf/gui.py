@@ -1,4 +1,5 @@
-"""Tkinter GUI: pick a .litematic, enter guide title/description, create the PDF.
+"""Tkinter GUI: pick a .litematic (or drop one on the window), enter guide
+title/description, create the PDF.
 
 Runs the exact same pipeline as the CLI (litematic2pdf.cli.main) in a worker
 thread; stdout is streamed into the built-in log.
@@ -13,6 +14,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import BRAND, __version__
+from .dnd import enable_drop, load_dnd, parse_drop_list, pick_schematic
 
 BG = "#f2ead8"
 CARD = "#faf5e9"
@@ -22,7 +24,10 @@ MUTED = "#8a7a66"
 
 
 class _QueueStdout:
-    """Minimal file-like that pushes written text into a queue."""
+    """Minimal text stream that pushes written text into a queue."""
+
+    encoding = "utf-8"
+    errors = "replace"
 
     def __init__(self, q):
         self.q = q
@@ -33,6 +38,9 @@ class _QueueStdout:
 
     def flush(self):
         pass
+
+    def isatty(self):
+        return False
 
 
 class GuideApp:
@@ -46,6 +54,7 @@ class GuideApp:
         root.geometry("600x640")
         root.minsize(560, 600)
         self._build_widgets()
+        self._enable_drop()
         root.after(120, self._poll_log)
 
     # ---------- UI ----------
@@ -62,6 +71,14 @@ class GuideApp:
                  font=("Segoe UI Semibold", 17)).pack(anchor="w", pady=(12, 0))
         tk.Label(head, text=f"схема .litematic → продажный PDF-гайд · {BRAND}",
                  bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+
+        # drop zone: doubles as the hint, turns green-ish while a file hovers
+        self.drop_hint = tk.Label(
+            self.root, text="Перетащите сюда файл .litematic  ·  или нажмите «Обзор…»",
+            bg=CARD, fg=MUTED, font=("Segoe UI", 10),
+            relief="groove", bd=1, pady=9, cursor="hand2")
+        self.drop_hint.pack(fill="x", padx=14, pady=(10, 0))
+        self.drop_hint.bind("<Button-1>", lambda _e: self._pick_file())
 
         body = tk.Frame(self.root, bg=BG)
         body.pack(fill="both", expand=True, **pad)
@@ -152,17 +169,62 @@ class GuideApp:
         body.rowconfigure(13, weight=1)
 
     # ---------- callbacks ----------
+    def _enable_drop(self):
+        """Accept a schematic dropped anywhere on the window or on the hint."""
+        _, drop_type = load_dnd()
+        self.drop_ok = False
+        for widget in (self.root, self.drop_hint):
+            if enable_drop(widget, self._on_drop, self._highlight_drop, drop_type):
+                self.drop_ok = True
+        self._hint()
+
+    def _hint(self):
+        """Show what the drop zone does right now (idle text)."""
+        if not self.drop_ok:
+            text = ("Перетаскивание недоступно (нет tkinterdnd2)  ·  "
+                    "нажмите «Обзор…»")
+        elif self.src_var.get().strip():
+            text = (f"Схема: {Path(self.src_var.get().strip()).name}  ·  "
+                    "перетащите другой файл или «Обзор…»")
+        else:
+            text = "Перетащите сюда файл .litematic  ·  или нажмите «Обзор…»"
+        self.drop_hint.configure(bg=CARD, fg=MUTED, text=text)
+
+    def _highlight_drop(self, active):
+        if active:
+            self.drop_hint.configure(bg="#e4eddc", fg=ACCENT,
+                                     text="Отпустите файл, чтобы открыть схему")
+        else:
+            self._hint()
+
+    def _on_drop(self, event):
+        self._highlight_drop(False)
+        paths = parse_drop_list(event.data, self.root.tk)
+        path, note = pick_schematic(paths)
+        if note:
+            self._log(f"! {note}\n")
+        if path is None:
+            if note:
+                messagebox.showwarning("Не та схема", note)
+            return
+        self._open_schematic(str(path))
+
+    def _open_schematic(self, path):
+        """Load *path* into the form: shown name, title and region list."""
+        self.src_var.set(path)
+        stem = Path(path).stem.replace("_", " ").replace("-", " ")
+        if not self.name_var.get().strip():
+            self.name_var.set(stem.title())
+        self._hint()
+        self._load_regions(path)
+
     def _pick_file(self):
         path = filedialog.askopenfilename(
             title="Выберите .litematic",
             filetypes=[("Litematica schematics", "*.litematic"), ("All files", "*.*")])
         if not path:
             return
-        self.src_var.set(path)
-        stem = Path(path).stem.replace("_", " ").replace("-", " ")
-        if not self.name_var.get().strip():
-            self.name_var.set(stem.title())
-        self._load_regions(path)
+        self._open_schematic(path)
 
     def _pick_out(self):
         src = self.src_var.get().strip()
@@ -221,21 +283,28 @@ class GuideApp:
         self._log(f"→ запуск: {Path(src).name}\n")
 
         def job():
-            real_stdout = sys.stdout
-            sys.stdout = _QueueStdout(self.q)
-            code = 0
+            real_stdout, real_stderr = sys.stdout, sys.stderr
+            stream = _QueueStdout(self.q)
+            sys.stdout = stream
+            sys.stderr = stream
+            code = 1
             try:
                 from .cli import main
-                main(argv)
-            except SystemExit as e:  # cli exits via sys.exit on errors
-                code = e.code if isinstance(e.code, int) else 1
-                if e.code and not isinstance(e.code, int):
-                    self.q.put(("log", f"Ошибка: {e.code}\n"))
+                result = main(argv)
+                code = result if isinstance(result, int) else 0
+            except SystemExit as e:  # both int codes and string messages
+                if isinstance(e.code, int):
+                    code = e.code
+                else:
+                    code = 1
+                    if e.code:
+                        self.q.put(("log", f"Ошибка: {e.code}\n"))
             except BaseException as e:
                 code = 1
                 self.q.put(("log", f"Ошибка: {type(e).__name__}: {e}\n"))
             finally:
                 sys.stdout = real_stdout
+                sys.stderr = real_stderr
                 self.q.put(("done", code))
         self.worker = threading.Thread(target=job, daemon=True)
         self.worker.start()
@@ -296,10 +365,10 @@ def _selftest():
             stale.unlink()
     try:
         from .cli import main as cli_main
-        cli_main([str(src), "-o", str(out_dir / "selftest.pdf"),
-                  "--title", "Selftest"])
-        ok = (out_dir / "selftest.pdf").exists()
-        result.write_text("ok" if ok else "no-pdf", encoding="utf-8")
+        code = cli_main([str(src), "-o", str(out_dir / "selftest.pdf"),
+                         "--title", "Selftest"])
+        ok = code == 0 and (out_dir / "selftest.pdf").exists()
+        result.write_text("ok" if ok else f"exit {code}", encoding="utf-8")
         return 0 if ok else 1
     except SystemExit as e:
         result.write_text(f"exit {e.code}", encoding="utf-8")
@@ -313,7 +382,8 @@ def _selftest():
 def main():
     if "--selftest" in sys.argv:
         return _selftest()
-    root = tk.Tk()
+    tk_class, _ = load_dnd()
+    root = tk_class() if tk_class is not None else tk.Tk()
     try:
         style = ttk.Style(root)
         style.theme_use("clam")
